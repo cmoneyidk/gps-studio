@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GPS Studio</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css">
+<style>
+*{box-sizing:border-box;margin:0;font-family:-apple-system,BlinkMacSystemFont,sans-serif}
+body{background:#0b0d17;color:#eef;overflow:hidden}
+#map{position:fixed;inset:0;background:#0b0d17}
+.leaflet-tile{filter:invert(1) hue-rotate(185deg) brightness(.9) contrast(.9)}
+#panel{position:fixed;z-index:1000;top:16px;left:16px;width:330px;max-height:calc(100vh - 32px);overflow:auto;
+ padding:18px;border-radius:22px;background:rgba(18,20,36,.82);backdrop-filter:blur(18px);
+ border:1px solid #ffffff1f;box-shadow:0 20px 60px #0009}
+h1{font-size:22px;background:linear-gradient(90deg,#6ee7ff,#a78bfa,#f472b6);-webkit-background-clip:text;color:transparent}
+#conn{font-size:12px;color:#9aa3c7;margin:6px 0 14px}
+#dot{display:inline-block;width:8px;height:8px;border-radius:9px;background:#f87171;margin-right:6px}
+#dot.on{background:#4ade80;box-shadow:0 0 10px #4ade80}
+.row{display:flex;gap:8px;margin-top:10px}
+button,input[type=text]{border:1px solid #ffffff1f;background:#ffffff0f;color:#eef;border-radius:12px;padding:10px 12px;font-size:13px}
+button{cursor:pointer;flex:1}
+button:hover{background:#ffffff22}
+button:disabled{opacity:.35;cursor:default}
+button.active,button.go{background:linear-gradient(90deg,#6366f1,#a855f7);border-color:transparent;font-weight:600}
+input[type=text]{width:100%}
+input[type=range]{width:100%;accent-color:#a855f7;margin-top:8px}
+label{font-size:13px;display:flex;gap:7px;align-items:center;margin-top:10px}
+.hint{font-size:12px;color:#9aa3c7;margin-top:10px;line-height:1.5}
+.big{font-size:28px;font-weight:700;margin-top:12px}
+#bar{height:6px;background:#ffffff14;border-radius:9px;margin-top:12px;overflow:hidden}
+#fill{height:100%;width:0;background:linear-gradient(90deg,#6ee7ff,#f472b6);transition:width .5s}
+.me{width:18px!important;height:18px!important;border-radius:50%;background:#6ee7ff;border:3px solid #fff;box-shadow:0 0 0 8px #6ee7ff44,0 0 24px #6ee7ff}
+.pin{width:14px!important;height:14px!important;border-radius:50%;background:#f472b6;border:2px solid #fff}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="panel">
+  <h1>GPS Studio</h1>
+  <div id="conn"><span id="dot"></span><span id="msg">Starting...</span></div>
+  <div class="row"><button id="tabT" class="active">Teleport</button><button id="tabR">Route</button></div>
+  <div class="row"><input type="text" id="q" placeholder="Search a place or type lat, lon"><button id="find" style="flex:0">Find</button></div>
+
+  <div id="teleport">
+    <div class="hint">Click anywhere on the map, then jump there.</div>
+    <div class="row"><button class="go" id="jump" disabled>Teleport here</button></div>
+  </div>
+
+  <div id="route" hidden>
+    <div class="hint">Click the map to add stops. Drag a pin to move it.</div>
+    <label><input type="checkbox" id="roads" checked> Follow roads</label>
+    <label><input type="checkbox" id="loop"> Loop forever</label>
+    <div class="big"><span id="mph">3</span> mph</div>
+    <input type="range" id="speed" min="1" max="600" value="3">
+    <div class="row">
+      <button data-s="3">Walk</button><button data-s="12">Bike</button><button data-s="35">Drive</button><button data-s="500">Fly</button>
+    </div>
+    <div class="row"><button id="undo">Undo</button><button id="wipe">Clear</button></div>
+    <div class="row"><button class="go" id="start" disabled>Start</button><button id="pause">Pause</button></div>
+    <div id="bar"><div id="fill"></div></div>
+    <div class="hint" id="info"></div>
+  </div>
+
+  <div class="row"><button id="reset">Restore my real location</button></div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const map = L.map('map', {zoomControl:false}).setView([40.758, -73.9855], 13);
+L.control.zoom({position:'bottomright'}).addTo(map);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom:19, attribution:'&copy; OpenStreetMap'}).addTo(map);
+const icon = c => L.divIcon({className:c, iconSize:[18,18]});
+const line = L.polyline([], {color:'#a855f7', weight:5, opacity:.9}).addTo(map);
+let mode='T', target=null, targetPin=null, me=null, stops=[], path=[], paused=false, total=0, version=0;
+
+async function post(name, data={}) {
+  const r = await fetch('/'+name, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)});
+  const j = await r.json();
+  if (!r.ok) alert(j.error || 'Something went wrong');
+  return j;
+}
+const ll = p => { const w = p.wrap(); return [w.lat, w.lng]; };
+
+function setTarget(latlng) {
+  target = latlng;
+  if (targetPin) targetPin.setLatLng(latlng);
+  else targetPin = L.marker(latlng, {icon:icon('pin')}).addTo(map);
+  $('jump').disabled = false;
+}
+function addStop(latlng) {
+  const m = L.marker(latlng, {icon:icon('pin'), draggable:true}).addTo(map);
+  m.on('dragend', rebuild);
+  stops.push(m);
+  rebuild();
+}
+async function rebuild() {
+  const mine = ++version;
+  $('start').disabled = true;
+  const pts = stops.map(m => ll(m.getLatLng()));
+  let next = pts;
+  $('info').textContent = '';
+  if ($('roads').checked && pts.length > 1) {
+    try {
+      const c = pts.map(p => p[1]+','+p[0]).join(';');
+      const r = await fetch(`https://router.project-osrm.org/route/v1/driving/${c}?overview=full&geometries=geojson`);
+      const j = await r.json();
+      next = j.routes[0].geometry.coordinates.map(p => [p[1], p[0]]);
+    } catch (e) { $('info').textContent = 'Road routing failed, using straight lines.'; }
+  }
+  if (mine !== version) return;
+  path = next;
+  line.setLatLngs(path);
+  total = 0;
+  for (let i=1;i<path.length;i++) total += map.distance(path[i-1], path[i]);
+  $('start').disabled = path.length < 2;
+  if (total) $('info').textContent += ` ${(total/1609.34).toFixed(2)} mi, about ${eta(total)}`;
+}
+function eta(metres) {
+  const s = metres / (+$('speed').value * 0.44704);
+  return s < 90 ? Math.round(s)+' sec' : s < 5400 ? Math.round(s/60)+' min' : (s/3600).toFixed(1)+' hr';
+}
+function setSpeed(mph) {
+  $('speed').value = mph;
+  $('mph').textContent = mph;
+  post('settings', {speed: mph * 1.609344});
+}
+function tab(t) {
+  mode = t;
+  $('tabT').classList.toggle('active', t==='T');
+  $('tabR').classList.toggle('active', t==='R');
+  $('teleport').hidden = t!=='T';
+  $('route').hidden = t!=='R';
+}
+async function search() {
+  const q = $('q').value.trim();
+  if (!q) return;
+  let hit;
+  const m = q.match(/^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/);
+  if (m) hit = [+m[1], +m[2]];
+  else {
+    const r = await fetch('https://nominatim.openstreetmap.org/search?format=json&limit=1&q='+encodeURIComponent(q));
+    const j = await r.json();
+    if (!j.length) return alert('Place not found');
+    hit = [+j[0].lat, +j[0].lon];
+  }
+  map.flyTo(hit, 15);
+  if (mode==='T') setTarget(L.latLng(hit));
+}
+
+map.on('click', e => mode==='T' ? setTarget(e.latlng) : addStop(e.latlng));
+$('tabT').onclick = () => tab('T');
+$('tabR').onclick = () => tab('R');
+$('find').onclick = search;
+$('q').onkeydown = e => { if (e.key==='Enter') search(); };
+$('jump').onclick = () => post('teleport', {pos: ll(target)});
+$('speed').oninput = e => setSpeed(+e.target.value);
+document.querySelectorAll('[data-s]').forEach(b => b.onclick = () => setSpeed(+b.dataset.s));
+$('loop').onchange = e => post('settings', {loop: e.target.checked});
+$('roads').onchange = rebuild;
+$('undo').onclick = () => { const m = stops.pop(); if (m) { m.remove(); rebuild(); } };
+$('wipe').onclick = () => { stops.forEach(m => m.remove()); stops = []; rebuild(); };
+$('start').onclick = async () => {
+  await post('settings', {speed: +$('speed').value*1.609344, loop: $('loop').checked});
+  post('route', {path});
+};
+$('pause').onclick = () => post('settings', {paused: !paused});
+$('reset').onclick = () => post('reset');
+
+setInterval(async () => {
+  try {
+    const s = await (await fetch('/status')).json();
+    $('dot').classList.toggle('on', s.connected);
+    $('msg').textContent = s.message;
+    paused = s.paused;
+    $('pause').textContent = paused ? 'Resume' : 'Pause';
+    $('fill').style.width = s.total ? (100*s.travelled/s.total)+'%' : '0';
+    if (s.pos) {
+      if (me) me.setLatLng(s.pos);
+      else me = L.marker(s.pos, {icon:icon('me'), zIndexOffset:999}).addTo(map);
+    } else if (me) { me.remove(); me = null; }
+  } catch (e) {
+    $('dot').classList.remove('on');
+    $('msg').textContent = 'App stopped. Run start.sh again.';
+  }
+}, 700);
+setSpeed(3);
+</script>
+</body>
+</html>
